@@ -1,3 +1,4 @@
+cat << 'EOF' > nids_bridge.py
 import json
 import time
 import os
@@ -7,8 +8,6 @@ import requests
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-import firebase_admin
-from firebase_admin import credentials, db, auth
 
 # ================= CONFIGURATION =================
 DB_URL = 'https://nids-3f976-default-rtdb.firebaseio.com/'
@@ -28,20 +27,11 @@ SENDER_PASSWORD = "ovqscidivcalbowg"
 ALERT_COOLDOWN_SECONDS = 60
 last_sent_times = {}
 
-# ================= FIREBASE ADMIN INITIALIZATION =================
-try:
-    cred = credentials.Certificate("serviceAccountKey.json")
-    firebase_admin.initialize_app(cred, {
-        'databaseURL': DB_URL
-    })
-    print("✅ Connected to Firebase Cloud Engine")
-except Exception as e:
-    print(f"❌ Firebase Admin Init Error: {e}")
-    sys.exit(1)
+print("✅ NIDS Client Engine Ready (Serverless REST Auth Mode)")
 
 
 def authenticate_user():
-    """Authenticates the user against Firebase Auth and sets alert delivery email."""
+    """Authenticates the user against Firebase Auth via REST API and sets alert delivery email."""
     if "--logout" in sys.argv and os.path.exists(CONFIG_FILE):
         os.remove(CONFIG_FILE)
         print("🚪 Logged out active sensor session.")
@@ -51,10 +41,10 @@ def authenticate_user():
         try:
             with open(CONFIG_FILE, 'r') as f:
                 config = json.load(f)
-                if config.get("uid") and config.get("email") and config.get("alert_email"):
+                if config.get("uid") and config.get("email") and config.get("alert_email") and config.get("idToken"):
                     print(f"🔑 Active Sensor Owner: {config['email']} (UID: {config['uid']})")
                     print(f"📧 Threat Notifications Routed to: {config['alert_email']}")
-                    return config["uid"], config["email"], config["alert_email"]
+                    return config["uid"], config["email"], config["alert_email"], config["idToken"]
         except Exception:
             pass
 
@@ -79,6 +69,7 @@ def authenticate_user():
     user_data = res.json()
     uid = user_data['localId']
     user_email = user_data['email']
+    id_token = user_data['idToken']
 
     # Prompt user for destination alert email (defaults to login email if left blank)
     print("\n📩 NOTIFICATION SETUP:")
@@ -91,13 +82,14 @@ def authenticate_user():
         json.dump({
             "uid": uid, 
             "email": user_email,
-            "alert_email": alert_email
+            "alert_email": alert_email,
+            "idToken": id_token
         }, f, indent=4)
 
     print(f"\n✅ Authenticated successfully as [{user_email}]!")
     print(f"📧 Alert destination set to: [{alert_email}]")
     print(f"💾 Session saved to {CONFIG_FILE}\n")
-    return uid, user_email, alert_email
+    return uid, user_email, alert_email, id_token
 
 
 def send_critical_email(recipient_email, payload):
@@ -109,7 +101,6 @@ def send_critical_email(recipient_email, payload):
     timestamp = payload.get("timestamp", "N/A")
     proto = payload.get("proto", "TCP")
     
-    # Create unique deduplication key for signature + attacker IP combination
     dedup_key = f"{src_ip}:{signature}"
     current_time = time.time()
     
@@ -181,14 +172,15 @@ def get_ip_location(ip_address):
 
 
 def run_bridge():
-    # Dynamic Authentication Check
-    sensor_uid, owner_email, alert_email = authenticate_user()
+    # Dynamic Authentication Check via REST API token
+    sensor_uid, owner_email, alert_email, id_token = authenticate_user()
     
     print(f"🛡️ NIDS LIVE: Routing logs to user path [/users/{sensor_uid}/network_alerts]...")
-    user_ref = db.reference(f'users/{sensor_uid}/network_alerts')
+    db_endpoint = f"{DB_URL}users/{sensor_uid}/network_alerts.json?auth={id_token}"
 
     if not os.path.exists(EVE_FILE):
         print(f"Creating missing log file: {EVE_FILE}")
+        os.makedirs(os.path.dirname(EVE_FILE), exist_ok=True)
         open(EVE_FILE, 'a').close()
 
     with open(EVE_FILE, "r") as f:
@@ -227,11 +219,11 @@ def run_bridge():
                         "lon": geo['lon']
                     }
                     
-                    # 1. Automatically push every alert to owner's database tree for records
-                    user_ref.push(payload)
+                    # Push alert using secure REST API with user token
+                    requests.post(db_endpoint, json=payload)
                     print(f"🚀 Cloud Alert Pushed to Dashboard for [{owner_email}]")
                     
-                    # 2. Automatically dispatch critical email (throttled/deduplicated via cooldown window)
+                    # Dispatch critical email if necessary
                     if severity == 1 or "Nmap" in signature or "Exploit" in signature:
                         send_critical_email(alert_email, payload)
 
@@ -244,3 +236,4 @@ def run_bridge():
 
 if __name__ == "__main__":
     run_bridge()
+EOF
